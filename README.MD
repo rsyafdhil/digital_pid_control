@@ -14,11 +14,12 @@ RPM secara real-time lewat USB.
 - Pengukuran RPM dua metode (frekuensi dan periode) ditampilkan di LCD
 - Pembacaan tegangan suplai
 
-## Arsitektur
+## Mindmap
 
-```
 ![Arsitektur Sistem PID Motor DC](images/mindmap.png)
-```
+
+- Arduino Due: baca encoder, hitung RPM, jalankan PID, kirim telemetri.
+- Dashboard: kirim perintah, tampilkan grafik.
 
 - Arduino Due: baca encoder, hitung RPM, jalankan PID, kirim telemetri.
 - Dashboard: kirim perintah, tampilkan grafik.
