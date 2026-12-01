@@ -1,0 +1,483 @@
+// Arduino Due - Motor PWM from knob encoder
+// RPM measured using two methods:
+//   F = Frequency method (pulses counted over 1 second, TC0 interrupt)
+//   T = Period method    (time between encoder pulses, TC1 timestamp)
+//
+// LCD  : Row 1 = PWM and RPM (Period) | Row 2 = RPM Frequency and RPM Period
+// Serial (115200 baud):
+//   SERIAL_PLOTTER = 0 -> tabel data di Serial Monitor (1 baris/detik)
+//   SERIAL_PLOTTER = 1 -> grafik PWM, RPM_F, RPM_T di Serial Plotter (10 Hz)
+// Serial Monitor dan Serial Plotter memakai port yang sama,
+// jadi buka salah satu saja lalu ubah SERIAL_PLOTTER sesuai kebutuhan.
+
+#include <LiquidCrystal.h>
+#include <Encoder.h>
+
+// default = 0
+// 0 = tabel Serial Monitor, 1 = Serial Plotter, 2 = dashboard (telemetri)
+#define SERIAL_MODE 0
+
+LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
+Encoder encModule(24, 25);
+
+// ================= PIN CONFIGURATION =================
+#define dirMotor   2
+#define pwmMotor   3
+#define stopButton 26
+#define motorA     50
+#define motorB     52
+const int voltPin = A11;           // sensor tegangan (ubah jika berbeda)
+
+// ================= VOLTAGE SENSOR =================
+const float R1 = 30000.0;          // ohm
+const float R2 = 3300.0;           // ohm
+const float VREF = 3.3;            // referensi ADC Due
+const int   ADC_MAX = 4095;        // resolusi 12 bit
+const float DIV_RATIO = (R1 + R2) / R2;   // ~10.09 (maks ~25 V pada 3.3 V)
+
+// ================= RPM PARAMETERS =================
+const int dt  = 1;                 // detik (window metode frekuensi)
+const int ppr = 700;               // pulsa per putaran
+
+const uint32_t TICK_HZ       = VARIANT_MCK / 2;   // TIMER_CLOCK1 = MCK/2
+const uint32_t TIMEOUT_TICKS = TICK_HZ;           // 1 detik tanpa pulsa -> 0 RPM
+
+// ================= PWM PARAMETERS =================
+const int PWM_STEP = 5;
+const int KNOB_MAX = 255 / PWM_STEP;
+
+// ================= ISR VARIABLES =================
+volatile long pulseCount = 0;
+volatile uint32_t lastPulseTicks = 0;
+volatile uint32_t periodTicks    = 0;
+volatile int8_t   pulseDir = 1;
+
+volatile int  rpmF = 0;
+volatile bool rpmFReady = false;
+
+long lastCount = 0;
+
+// ================= MAIN VARIABLES =================
+int lastPwm = 9999;
+int rpmT = 0;
+int rpmFShown = 0;
+float voltage = 0.0;
+unsigned long lastTUpdate = 0;
+unsigned long sampleNo = 0;
+
+// ================= PID =================
+volatile float Kp = 0.3f, Ki = 0.5f, Kd = 0.0f;
+volatile float setpointRpm = 0;
+volatile bool  pidMode  = false;     // false = knob->PWM, true = PID
+volatile bool  ctrlTick = false;     // flag telemetri
+volatile float rpmFilt  = 0;
+volatile int   pidOut   = 0;
+
+const float TS = 0.02f;              // 20 ms (50 Hz)
+const int   SP_STEP = 10;            // 1 klik knob = 10 RPM (mode PID)
+
+float integ = 0, prevMeas = 0;
+long  lastCtrlCount = 0;
+
+// 50 Hz: hitung RPM dari selisih pulsa + PID (TC0 channel 1)
+void TC1_Handler() {
+  TC_GetStatus(TC0, 1);
+
+  long c = pulseCount;
+  long d = c - lastCtrlCount;
+  lastCtrlCount = c;
+
+  float rpm = d * 60.0f / (ppr * TS);
+  rpmFilt += 0.3f * (rpm - rpmFilt);          // low-pass
+
+  if (!pidMode) {                              // open loop: reset state PID
+    integ = 0;
+    prevMeas = rpmFilt;
+    ctrlTick = true;
+    return;
+  }
+
+  float e     = setpointRpm - rpmFilt;
+  float dTerm = -(rpmFilt - prevMeas) / TS;    // derivative on measurement
+  prevMeas = rpmFilt;
+
+  float uRaw = Kp * e + integ + Kd * dTerm;
+  float u    = constrain(uRaw, -255.0f, 255.0f);
+
+  // anti-windup
+  if (u == uRaw || (uRaw > 255 && e < 0) || (uRaw < -255 && e > 0)) {
+    integ += Ki * e * TS;
+    integ = constrain(integ, -255.0f, 255.0f);
+  }
+
+  pidOut = (int)u;
+  applyMotor(pidOut);
+  ctrlTick = true;
+}
+
+// ================= PARSER SERIAL =================
+void parseCmd(char *s) {
+  float v = 0;
+  char *sp = strchr(s, ' ');
+  if (sp) { *sp = 0; v = atof(sp + 1); }
+
+  if      (!strcmp(s, "KP"))   Kp = v;
+  else if (!strcmp(s, "KI"))   Ki = v;
+  else if (!strcmp(s, "KD"))   Kd = v;
+  else if (!strcmp(s, "SP")) {
+  setpointRpm = v;
+  if (!pidMode) { integ = 0; pidMode = true; }
+  }
+  else if (!strcmp(s, "MODE")) {
+    pidMode = (v != 0);
+    integ = 0;
+    if (!pidMode) { encModule.write(0); lastPwm = 9999; }   // keluar PID -> motor berhenti
+  }
+  else if (!strcmp(s, "STOP")) {
+    setpointRpm = 0;
+    pidMode = false;
+    encModule.write(0);
+    lastPwm = 9999;                                          // paksa applyMotor(0)
+  }
+}
+
+void handleSerial() {
+  static char buf[32];
+  static uint8_t n = 0;
+  while (Serial.available()) {
+    char ch = Serial.read();
+    if (ch == '\n') { buf[n] = 0; n = 0; parseCmd(buf); }
+    else if (ch != '\r' && n < sizeof(buf) - 1) buf[n++] = ch;
+  }
+}
+
+// =================================================
+// FREE-RUNNING TIMESTAMP TIMER (TC1 CH0 = TC3)
+// =================================================
+void startTimestampTimer() {
+  pmc_set_writeprotect(false);
+  pmc_enable_periph_clk(ID_TC3);
+  TC_Configure(TC1, 0, TC_CMR_TCCLKS_TIMER_CLOCK1);
+  TC_Start(TC1, 0);
+}
+
+// =================================================
+// TIMER INTERRUPT CONFIGURATION
+// =================================================
+void startTimer(Tc *tc, uint32_t channel, IRQn_Type irq, uint32_t frequencyHz) {
+  pmc_set_writeprotect(false);
+  pmc_enable_periph_clk((uint32_t)irq);
+
+  TC_Configure(tc, channel,
+               TC_CMR_WAVE | TC_CMR_WAVSEL_UP_RC | TC_CMR_TCCLKS_TIMER_CLOCK4);
+
+  uint32_t rc = VARIANT_MCK / 128 / frequencyHz;
+  TC_SetRC(tc, channel, rc);
+  TC_Start(tc, channel);
+
+  tc->TC_CHANNEL[channel].TC_IER = TC_IER_CPCS;
+  tc->TC_CHANNEL[channel].TC_IDR = ~TC_IER_CPCS;
+
+  NVIC_EnableIRQ(irq);
+}
+
+// =================================================
+// FREQUENCY METHOD - 1 SECOND
+// =================================================
+void TC0_Handler() {
+  TC_GetStatus(TC0, 0);
+
+  long count = pulseCount;
+  long delta = count - lastCount;
+  lastCount = count;
+
+  rpmF = (delta * 60) / (ppr * dt);
+  rpmFReady = true;
+}
+
+// =================================================
+// MOTOR ENCODER INTERRUPT
+// =================================================
+void onMotorPulse() {
+  uint32_t now = TC_ReadCV(TC1, 0);
+  uint32_t d = now - lastPulseTicks;
+  lastPulseTicks = now;
+
+  periodTicks = (d > TIMEOUT_TICKS) ? 0 : d;
+
+  pulseDir = digitalRead(motorB) ? -1 : 1;
+  pulseCount += pulseDir;
+}
+
+// =================================================
+// MOTOR PWM CONTROL
+// =================================================
+void applyMotor(int pwm) {
+  int duty = abs(pwm);
+
+  if (pwm <= 0) {
+    digitalWrite(dirMotor, LOW);
+    analogWrite(pwmMotor, duty);
+  } else {
+    digitalWrite(dirMotor, HIGH);
+    analogWrite(pwmMotor, 255 - duty);
+  }
+}
+
+// =================================================
+// VOLTAGE SENSOR (rata-rata 16 sampel)
+// =================================================
+float readVoltage() {
+  long sum = 0;
+  for (int i = 0; i < 16; i++) sum += analogRead(voltPin);
+  float adc = sum / 16.0;
+  float vPin = adc * VREF / ADC_MAX;   // tegangan di pin ADC
+  return vPin * DIV_RATIO;             // tegangan sebenarnya
+}
+
+// =================================================
+// LCD DISPLAY
+// =================================================
+void updateLCD(int pwm, int frequencyRPM, int periodRPM) {
+  lcd.setCursor(0, 0);
+  lcd.print("P:");
+  lcd.print(pwm);
+  lcd.print(" R:");
+  lcd.print(periodRPM);
+  lcd.print("      ");
+
+  lcd.setCursor(0, 1);
+  lcd.print("F:");
+  lcd.print(frequencyRPM);
+  lcd.print(" T:");
+  lcd.print(periodRPM);
+  lcd.print("      ");
+}
+
+// =================================================
+// SERIAL OUTPUT
+// =================================================
+void printTableHeader() {
+  Serial.println(F("No\tPWM\tDuty(%)\tRPM_F\tRPM_T\tV(volt)"));
+}
+
+void printTableRow(int pwm, int rF, int rT, float v) {
+  sampleNo++;
+  Serial.print(sampleNo);
+  Serial.print('\t');
+  Serial.print(pwm);
+  Serial.print('\t');
+  Serial.print(abs(pwm) * 100.0 / 255.0, 1);
+  Serial.print('\t');
+  Serial.print(rF);
+  Serial.print('\t');
+  Serial.print(rT);
+  Serial.print('\t');
+  Serial.println(v, 2);
+}
+
+void printPlotter(int pwm, int rF, int rT) {
+  Serial.print("PWM:");   Serial.print(pwm);
+  Serial.print(",RPM_F:"); Serial.print(rF);
+  Serial.print(",RPM_T:"); Serial.println(rT);
+}
+
+// =================================================
+// SETUP
+// =================================================
+void setup() {
+  Serial.begin(115200);
+  analogReadResolution(12);
+  
+
+  lcd.begin(16, 2);
+  pinMode(10, OUTPUT);
+  analogWrite(10, 50);               // backlight LCD
+
+  pinMode(dirMotor, OUTPUT);
+  pinMode(pwmMotor, OUTPUT);
+  pinMode(stopButton, INPUT_PULLUP);
+  applyMotor(0);
+
+  pinMode(motorA, INPUT_PULLUP);
+  pinMode(motorB, INPUT_PULLUP);
+
+  lcd.clear();
+  lcd.setCursor(0, 0); lcd.print("P:0 R:0");
+  lcd.setCursor(0, 1); lcd.print("F:0 T:0");
+
+  startTimestampTimer();
+
+  attachInterrupt(digitalPinToInterrupt(motorA), onMotorPulse, RISING);
+
+  startTimer(TC0, 0, TC0_IRQn, 1);   // 1 Hz untuk metode frekuensi
+  startTimer(TC0, 1, TC1_IRQn, 50);   // 50 Hz untuk PID
+
+// #if !SERIAL_PLOTTER
+//   printTableHeader();
+// #endif
+
+#if SERIAL_MODE == 0
+  printTableHeader();
+#endif
+}
+
+// =================================================
+// LOOP
+// =================================================
+// void loop() {
+
+//   // ---------- KNOB -> PWM ----------
+//   long knob = encModule.read() / 4;
+
+//   if (digitalRead(stopButton) == LOW) {
+//     encModule.write(0);
+//     knob = 0;
+//   }
+
+//   if (knob > KNOB_MAX) {
+//     knob = KNOB_MAX;
+//     encModule.write(knob * 4);
+//   }
+//   if (knob < -KNOB_MAX) {
+//     knob = -KNOB_MAX;
+//     encModule.write(knob * 4);
+//   }
+
+//   int pwm = knob * PWM_STEP;
+
+//   if (pwm != lastPwm) {
+//     lastPwm = pwm;
+//     applyMotor(pwm);
+//   }
+
+//   // ---------- FREQUENCY RPM (1 s) ----------
+//   bool newFreqData = false;
+//   if (rpmFReady) {
+//     noInterrupts();
+//     rpmFShown = rpmF;
+//     rpmFReady = false;
+//     interrupts();
+//     newFreqData = true;
+//   }
+
+//   // ---------- PERIOD RPM (tiap 100 ms) ----------
+//   if (millis() - lastTUpdate >= 100) {
+//     lastTUpdate = millis();
+
+//     noInterrupts();
+//     uint32_t p    = periodTicks;
+//     uint32_t last = lastPulseTicks;
+//     int8_t   dir  = pulseDir;
+//     interrupts();
+
+//     uint32_t since = TC_ReadCV(TC1, 0) - last;
+
+//     if (p == 0 || since > TIMEOUT_TICKS) {
+//       rpmT = 0;
+//     } else {
+//       if (since > p) p = since;      // motor melambat
+//       rpmT = (int)((int64_t)dir * 60 * TICK_HZ / ((int64_t)p * ppr));
+//     }
+
+//     voltage = readVoltage();
+//     updateLCD(pwm, rpmFShown, rpmT);
+
+// #if SERIAL_PLOTTER
+//     printPlotter(pwm, rpmFShown, rpmT);
+// #endif
+//   }
+
+// #if !SERIAL_PLOTTER
+//   // satu baris tabel setiap data frekuensi baru (1 detik)
+//   if (newFreqData) {
+//     printTableRow(pwm, rpmFShown, rpmT, voltage);
+//   }
+// #endif
+// }
+
+// ==================== NEW LOOP ========================
+void loop() {
+  static long lastKnob = 0;
+
+  // ---------- KNOB ----------
+  long knob = encModule.read() / 4;
+
+  if (digitalRead(stopButton) == LOW) {
+    encModule.write(0);
+    knob = 0;
+    setpointRpm = 0;
+    pidMode = false;
+    lastPwm = 9999;
+  }
+  if (knob > KNOB_MAX)  { knob = KNOB_MAX;  encModule.write(knob * 4); }
+  if (knob < -KNOB_MAX) { knob = -KNOB_MAX; encModule.write(knob * 4); }
+
+  int pwmKnob = knob * PWM_STEP;
+
+  if (pidMode) {
+    // mode PID: knob mengubah setpoint, PWM diatur ISR PID
+    if (knob != lastKnob) setpointRpm = knob * SP_STEP;
+  } else {
+    // mode open loop: knob -> PWM langsung
+    if (pwmKnob != lastPwm) {
+      lastPwm = pwmKnob;
+      applyMotor(pwmKnob);
+    }
+  }
+  lastKnob = knob;   // selalu diperbarui, supaya SP dari dashboard tidak tertimpa knob
+
+  handleSerial();
+
+  // ---------- FREQUENCY RPM (1 s) ----------
+  bool newFreqData = false;
+  if (rpmFReady) {
+    noInterrupts();
+    rpmFShown = rpmF;
+    rpmFReady = false;
+    interrupts();
+    newFreqData = true;
+  }
+
+  // ---------- PERIOD RPM (tiap 100 ms) ----------
+  if (millis() - lastTUpdate >= 100) {
+    lastTUpdate = millis();
+
+    noInterrupts();
+    uint32_t p    = periodTicks;
+    uint32_t last = lastPulseTicks;
+    int8_t   dir  = pulseDir;
+    interrupts();
+
+    uint32_t since = TC_ReadCV(TC1, 0) - last;
+
+    if (p == 0 || since > TIMEOUT_TICKS) {
+      rpmT = 0;
+    } else {
+      if (since > p) p = since;
+      rpmT = (int)((int64_t)dir * 60 * TICK_HZ / ((int64_t)p * ppr));
+    }
+
+    voltage = readVoltage();
+    updateLCD(pidMode ? pidOut : pwmKnob, rpmFShown, rpmT);
+
+#if SERIAL_MODE == 1
+    printPlotter(pidMode ? pidOut : pwmKnob, rpmFShown, rpmT);
+#endif
+  }
+
+#if SERIAL_MODE == 0
+  if (newFreqData) printTableRow(pwmKnob, rpmFShown, rpmT, voltage);
+#endif
+
+#if SERIAL_MODE == 2
+  // telemetri 50 Hz untuk dashboard
+  if (ctrlTick) {
+    ctrlTick = false;
+    Serial.print("T,");  Serial.print(millis());
+    Serial.print(',');   Serial.print(setpointRpm);
+    Serial.print(',');   Serial.print(rpmFilt);
+    Serial.print(',');   Serial.println(pidOut);
+  }
+#endif
+}

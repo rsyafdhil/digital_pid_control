@@ -1,0 +1,10 @@
+run in terminal :
+source .venv/bin/activate
+
+untuk git clone :
+
+
+
+dashboard.py masih dalam pengembangan, belum bisa otomatis menyesuaikan input dashboard PIDnya
+
+dashboard_trigger.py sudah bisa berjalan PIDnya
