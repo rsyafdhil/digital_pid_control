@@ -9,6 +9,8 @@ RPM secara real-time lewat USB.
 - Kontrol PID kecepatan motor, loop tetap 50 Hz (timer interrupt)
 - Live tuning: ubah Kp, Ki, Kd, dan setpoint dari dashboard tanpa upload ulang
 - Grafik RPM vs setpoint real-time (telemetri 50 Hz)
+- Auto-Tuning Ziegler–Nichols berbasis relay feedback dan RPM aktual encoder
+- Preview hasil tuning dan penerapan gain hanya setelah persetujuan pengguna
 - Anti-windup dan derivative-on-measurement
 - Mode open loop: knob encoder di board mengatur PWM langsung
 - Pengukuran RPM dua metode (frekuensi dan periode) ditampilkan di LCD
@@ -40,19 +42,19 @@ Encoder motor: 700 pulsa per putaran (kanal A, rising edge).
 ## Struktur folder
 
 ```
-firmware/pid_motor/pid_motor.ino   # sketch Arduino Due
-dashboard/dashboard_manual.py      # dashboard utama
+firmware/pidcontrol/pidcontrol.ino # sketch Arduino Due
+dashboard/dashboard_auto.py        # dashboard utama
 dashboard/test.py, diag.py         # skrip tes serial
-dashboard/requirements.txt         # requirements
+requirements.txt                   # dependencies Python
 ```
 
 ## Cara menjalankan
 
 ### 1. Firmware
 
-1. Buka `firmware/pid_motor/pid_motor.ino` di Arduino IDE.
+1. Buka `firmware/pidcontrol/pidcontrol.ino` di Arduino IDE.
 2. Pasang library: `LiquidCrystal`, `Encoder` (Paul Stoffregen).
-3. Pastikan `#define SERIAL_MODE 2` di bagian atas sketch.
+3. Pastikan `#define SERIAL_MODE 2` di bagian atas sketch (mode dashboard).
 4. Pilih board Arduino Due (Programming Port), upload.
 
 ### 2. Dashboard
@@ -60,6 +62,24 @@ dashboard/requirements.txt         # requirements
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\Activate.ps1
-pip install -r dashboard/requirements.txt
-python3 dashboard/dashboard.py
+pip install -r requirements.txt
+python dashboard/dashboard_auto.py
 ```
+
+### Auto-Tuning
+
+1. Hubungkan dashboard setelah firmware `SERIAL_MODE 2` berjalan dan tunggu
+   telemetri masuk.
+2. Atur setpoint positif antara **30–200 RPM**. Relay PWM dapat dipilih antara
+   **10–120**; mulai dengan nilai rendah dan pastikan motor/driver aman.
+3. Tekan **AUTO TUNING**. Dashboard menampilkan RPM aktual dan status osilasi.
+   Proses dapat dibatalkan kapan saja dengan **Cancel Tuning** atau **STOP**.
+4. Hasil `Ku`, `Pu`, `Kp`, `Ki`, `Kd`, serta durasi akan ditampilkan jika
+   osilasi valid. Pilih **Apply Parameters** untuk mengirim gain ke board;
+   **Discard** membuang hasil tanpa mengubah gain aktif.
+
+Firmware membatasi pengujian hingga 90 detik, PWM relay 0–120, dan 200 RPM
+(batas nominal sesuai model motor yang dicantumkan proyek);
+pengujian berhenti bila pulsa encoder tidak terdeteksi saat relay aktif. Nilai
+batas RPM ini perlu dikonfirmasi terhadap datasheet motor/hardware dan
+diturunkan bila spesifikasinya memerlukan batas yang lebih rendah.

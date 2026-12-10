@@ -12,10 +12,11 @@
 
 #include <LiquidCrystal.h>
 #include <Encoder.h>
+#include <math.h>
 
-// default = 0
+// default = 2
 // 0 = tabel Serial Monitor, 1 = Serial Plotter, 2 = dashboard (telemetri)
-#define SERIAL_MODE 0
+#define SERIAL_MODE 2
 
 LiquidCrystal lcd(8, 9, 4, 5, 6, 7);
 Encoder encModule(24, 25);
@@ -72,12 +73,52 @@ volatile bool  pidMode  = false;     // false = knob->PWM, true = PID
 volatile bool  ctrlTick = false;     // flag telemetri
 volatile float rpmFilt  = 0;
 volatile int   pidOut   = 0;
+volatile bool  tuningActive = false;
+volatile bool  tuneForceStop = false;
+volatile bool  tuneRelayHigh = false;
+volatile uint8_t tuneEvent = 0;
+volatile uint16_t tuneElapsedTicks = 0;
+volatile uint16_t tuneNoPulseTicks = 0;
+volatile int tuneRelayPwm = 80;
+volatile float tuneSetpointRpm = 0;
+volatile bool tuneSavedPidMode = false;
+volatile float tuneSavedSetpointRpm = 0;
+
+const float TUNE_MAX_RPM = 200.0f;
+const int TUNE_MIN_PWM = 10;
+const int TUNE_MAX_PWM = 120;
+const uint16_t TUNE_TIMEOUT_TICKS = 4500;  // 90 s at 50 Hz
+const uint16_t TUNE_SENSOR_TIMEOUT_TICKS = 100;  // 2 s without encoder pulses
 
 const float TS = 0.02f;              // 20 ms (50 Hz)
 const int   SP_STEP = 10;            // 1 klik knob = 10 RPM (mode PID)
 
 float integ = 0, prevMeas = 0;
 long  lastCtrlCount = 0;
+
+void applyMotor(int pwm);
+
+void finishTune(uint8_t event) {
+  if (!tuningActive) return;
+  tuningActive = false;
+  tuneEvent = event;
+  integ = 0;
+  prevMeas = rpmFilt;
+  if (event == 2 || event == 3 || event == 4) {
+    setpointRpm = 0;
+    pidMode = false;
+    tuneForceStop = true;
+    lastPwm = 9999;
+    applyMotor(0);
+  } else {
+    setpointRpm = tuneSavedSetpointRpm;
+    pidMode = tuneSavedPidMode;
+    if (!pidMode) {
+      lastPwm = 9999;
+      applyMotor(0);
+    }
+  }
+}
 
 // 50 Hz: hitung RPM dari selisih pulsa + PID (TC0 channel 1)
 void TC1_Handler() {
@@ -89,6 +130,29 @@ void TC1_Handler() {
 
   float rpm = d * 60.0f / (ppr * TS);
   rpmFilt += 0.3f * (rpm - rpmFilt);          // low-pass
+
+  if (tuningActive) {
+    tuneElapsedTicks++;
+    if (tuneElapsedTicks >= TUNE_TIMEOUT_TICKS) {
+      finishTune(3);  // tuning timeout
+    } else if (fabs(rpmFilt) > TUNE_MAX_RPM) {
+      finishTune(4);  // overspeed
+    } else if (tuneRelayHigh && d == 0) {
+      if (++tuneNoPulseTicks >= TUNE_SENSOR_TIMEOUT_TICKS) {
+        finishTune(2);  // no encoder pulses while relay output is energized
+      }
+    } else {
+      tuneNoPulseTicks = 0;
+      if (tuneRelayHigh && rpmFilt >= tuneSetpointRpm) {
+        tuneRelayHigh = false;
+      } else if (!tuneRelayHigh && rpmFilt <= tuneSetpointRpm) {
+        tuneRelayHigh = true;
+      }
+      applyMotor(tuneRelayHigh ? tuneRelayPwm : 0);
+      ctrlTick = true;
+      return;
+    }
+  }
 
   if (!pidMode) {                              // open loop: reset state PID
     integ = 0;
@@ -118,8 +182,51 @@ void TC1_Handler() {
 // ================= PARSER SERIAL =================
 void parseCmd(char *s) {
   float v = 0;
+  if (!strcmp(s, "TUNE STOP")) {
+    noInterrupts();
+    finishTune(5);
+    interrupts();
+    return;
+  }
+  if (!strncmp(s, "TUNE START ", 11)) {
+    char *args = s + 11;
+    char *separator = strchr(args, ' ');
+    if (!separator) {
+      tuneEvent = 6;
+      return;
+    }
+    *separator = 0;
+    float requestedSetpoint = atof(args);
+    int requestedPwm = atoi(separator + 1);
+    if (tuningActive || !isfinite(requestedSetpoint) ||
+        requestedSetpoint < 30.0f ||
+        requestedSetpoint > TUNE_MAX_RPM ||
+        requestedPwm < TUNE_MIN_PWM || requestedPwm > TUNE_MAX_PWM) {
+      tuneEvent = 6;
+      return;
+    }
+    noInterrupts();
+    tuneSavedPidMode = pidMode;
+    tuneSavedSetpointRpm = setpointRpm;
+    tuneSetpointRpm = requestedSetpoint;
+    tuneRelayPwm = requestedPwm;
+    tuneRelayHigh = true;
+    tuneElapsedTicks = 0;
+    tuneNoPulseTicks = 0;
+    integ = 0;
+    prevMeas = rpmFilt;
+    setpointRpm = requestedSetpoint;
+    pidMode = false;
+    tuneEvent = 1;
+    tuningActive = true;
+    interrupts();
+    return;
+  }
+
   char *sp = strchr(s, ' ');
   if (sp) { *sp = 0; v = atof(sp + 1); }
+
+  if (tuningActive && strcmp(s, "STOP")) return;
 
   if      (!strcmp(s, "KP"))   Kp = v;
   else if (!strcmp(s, "KI"))   Ki = v;
@@ -134,10 +241,14 @@ void parseCmd(char *s) {
     if (!pidMode) { encModule.write(0); lastPwm = 9999; }   // keluar PID -> motor berhenti
   }
   else if (!strcmp(s, "STOP")) {
+    noInterrupts();
+    finishTune(5);
     setpointRpm = 0;
     pidMode = false;
     encModule.write(0);
     lastPwm = 9999;                                          // paksa applyMotor(0)
+    applyMotor(0);
+    interrupts();
   }
 }
 
@@ -403,7 +514,14 @@ void loop() {
   // ---------- KNOB ----------
   long knob = encModule.read() / 4;
 
+  if (tuneForceStop) {
+    encModule.write(0);
+    knob = 0;
+    tuneForceStop = false;
+  }
+
   if (digitalRead(stopButton) == LOW) {
+    finishTune(5);
     encModule.write(0);
     knob = 0;
     setpointRpm = 0;
@@ -415,7 +533,9 @@ void loop() {
 
   int pwmKnob = knob * PWM_STEP;
 
-  if (pidMode) {
+  if (tuningActive) {
+    // Relay output is owned by the deterministic control-timer ISR.
+  } else if (pidMode) {
     // mode PID: knob mengubah setpoint, PWM diatur ISR PID
     if (knob != lastKnob) setpointRpm = knob * SP_STEP;
   } else {
@@ -459,7 +579,9 @@ void loop() {
     }
 
     voltage = readVoltage();
-    updateLCD(pidMode ? pidOut : pwmKnob, rpmFShown, rpmT);
+    int displayedPwm = tuningActive ? (tuneRelayHigh ? tuneRelayPwm : 0) :
+                       (pidMode ? pidOut : pwmKnob);
+    updateLCD(displayedPwm, rpmFShown, rpmT);
 
 #if SERIAL_MODE == 1
     printPlotter(pidMode ? pidOut : pwmKnob, rpmFShown, rpmT);
@@ -472,12 +594,39 @@ void loop() {
 
 #if SERIAL_MODE == 2
   // telemetri 50 Hz untuk dashboard
+  if (tuneEvent) {
+    noInterrupts();
+    uint8_t event = tuneEvent;
+    tuneEvent = 0;
+    interrupts();
+    if (event == 1) Serial.println("A,TUNING");
+    else if (event == 2) Serial.println("F,TUNE,SENSOR");
+    else if (event == 3) Serial.println("F,TUNE,TIMEOUT");
+    else if (event == 4) Serial.println("F,TUNE,OVERSPEED");
+    else if (event == 6) Serial.println("F,TUNE,INVALID");
+    else Serial.println("A,IDLE");
+  }
   if (ctrlTick) {
     ctrlTick = false;
     Serial.print("T,");  Serial.print(millis());
     Serial.print(',');   Serial.print(setpointRpm);
     Serial.print(',');   Serial.print(rpmFilt);
-    Serial.print(',');   Serial.println(pidOut);
+    Serial.print(',');
+    Serial.println(tuningActive ? (tuneRelayHigh ? tuneRelayPwm : 0) :
+                   (pidMode ? pidOut : pwmKnob));
+  }
+#endif
+
+#if SERIAL_MODE != 2
+  if (tuneEvent) {
+    noInterrupts();
+    uint8_t event = tuneEvent;
+    tuneEvent = 0;
+    interrupts();
+    if (event == 2) Serial.println("F,TUNE,SENSOR");
+    else if (event == 3) Serial.println("F,TUNE,TIMEOUT");
+    else if (event == 4) Serial.println("F,TUNE,OVERSPEED");
+    else if (event == 6) Serial.println("F,TUNE,INVALID");
   }
 #endif
 }
