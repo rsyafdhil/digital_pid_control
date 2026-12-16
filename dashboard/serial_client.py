@@ -22,6 +22,7 @@ class TelemetrySample:
     rpm: float
     pwm: int
     saturated: bool
+    seq: int | None = None
 
 
 class SerialClient:
@@ -36,6 +37,9 @@ class SerialClient:
         self._tx_thread = None
         self._tx_error = None
         self._error_lock = threading.Lock()
+        self.dropped_packets = 0
+        self.corrupt_lines = 0
+        self._last_seq = None
 
     @property
     def is_connected(self):
@@ -60,6 +64,9 @@ class SerialClient:
 
         with self._error_lock:
             self._tx_error = None
+        self.dropped_packets = 0
+        self.corrupt_lines = 0
+        self._last_seq = None
 
         if port_name == "SIMULATOR":
             self._ser = MotorSimulatorSerial(timeout=0)
@@ -110,6 +117,7 @@ class SerialClient:
                 self._ser = None
                 self._buf = b""
                 self._is_simulator = False
+                self._last_seq = None
 
     def pop_error(self):
         with self._error_lock:
@@ -195,10 +203,13 @@ class SerialClient:
             if not text:
                 continue
             parts = text.split(",")
-            if parts[0] in ("A", "F"):
+            if parts[0] in ("A", "F", "C"):
                 statuses.append(text)
                 continue
-            if parts[0] == "T" and len(parts) >= 5:
+            if parts[0] == "T":
+                if len(parts) < 5:
+                    self.corrupt_lines += 1
+                    continue
                 try:
                     time_s = float(parts[1]) / 1000.0
                     setpoint = float(parts[2])
@@ -208,8 +219,16 @@ class SerialClient:
                         saturated = int(parts[5]) != 0
                     else:
                         saturated = abs(pwm) >= PWM_MAX
+                    seq = int(parts[6]) if len(parts) >= 7 else None
                 except ValueError:
+                    self.corrupt_lines += 1
                     continue
-                samples.append(TelemetrySample(time_s, setpoint, rpm, pwm, saturated))
+                if seq is not None:
+                    if self._last_seq is not None and seq > self._last_seq + 1:
+                        self.dropped_packets += (seq - self._last_seq - 1)
+                    self._last_seq = seq
+                samples.append(TelemetrySample(time_s, setpoint, rpm, pwm, saturated, seq))
+            else:
+                self.corrupt_lines += 1
 
         return samples, statuses
