@@ -68,7 +68,7 @@ unsigned long sampleNo = 0;
 
 // ================= PID =================
 const float RPM_MIN      = 0.0f;
-const float RPM_MAX      = 200.0f;
+const float RPM_MAX      = 1000.0f;  // Dinaikkan +800 RPM dari batas lama 200 RPM
 const float PID_GAIN_MIN = 0.0f;
 const float PID_GAIN_MAX = 100.0f;
 const float KB_MIN       = 0.0f;
@@ -282,6 +282,18 @@ void parseCmd(char *s) {
     return;
   }
 
+  if (!strcmp(s, "CFG")) {
+#if SERIAL_MODE == 2
+    // Kirim konfigurasi aktif agar dashboard sinkron dengan firmware saat reconnect
+    Serial.print("C,");  Serial.print(Kp, 4);
+    Serial.print(',');   Serial.print(Ki, 4);
+    Serial.print(',');   Serial.print(Kd, 4);
+    Serial.print(',');   Serial.print(Kb, 4);
+    Serial.print(',');   Serial.println(Tf, 4);
+#endif
+    return;
+  }
+
   if (tuningActive && strcmp(s, "STOP")) return;
 
   if (!strcmp(s, "STOP")) {
@@ -317,8 +329,11 @@ void parseCmd(char *s) {
   else if (!strcmp(s, "TF")) {
     noInterrupts();
     Tf = clampFloat(v, TF_MIN, TF_MAX);
-    dFilt = 0.0f;
-    prevMeas = rpmFilt;
+    // Saat PID aktif, pertahankan dFilt agar perubahan Tf tidak memicu lonjakan PWM
+    if (!pidMode) {
+      dFilt = 0.0f;
+      prevMeas = rpmFilt;
+    }
     interrupts();
   }
   else if (!strcmp(s, "SP")) {
@@ -711,6 +726,8 @@ void loop() {
   }
   if (ctrlTick) {
     ctrlTick = false;
+    static uint32_t telemetrySeq = 0;   // Nomor urut paket untuk deteksi packet loss di dashboard
+    telemetrySeq++;
     int outPwm = tuningActive ? (tuneRelayHigh ? tuneRelayPwm : 0) :
                  (pidMode ? pidOut : pwmKnob);
     int satFlag = (pidMode && !tuningActive && pidSaturated) ? 1 : 0;
@@ -718,7 +735,8 @@ void loop() {
     Serial.print(',');   Serial.print(setpointRpm);
     Serial.print(',');   Serial.print(rpmFilt);
     Serial.print(',');   Serial.print(outPwm);
-    Serial.print(',');   Serial.println(satFlag);
+    Serial.print(',');   Serial.print(satFlag);
+    Serial.print(',');   Serial.println(telemetrySeq);
   }
 #endif
 

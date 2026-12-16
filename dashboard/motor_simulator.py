@@ -33,6 +33,7 @@ class MotorSimulatorSerial:
         self.in_buffer = bytearray()
         self.last_update = time.monotonic()
         self.sim_elapsed_ms = 0
+        self.seq = 0
         self.tuning = False
         self.tuning_setpoint = 0.0
         self.tuning_pwm = 0
@@ -94,6 +95,12 @@ class MotorSimulatorSerial:
     def _handle_command(self, command):
         if not command:
             return
+        if command == "CFG":
+            self._append_line(
+                f"C,{self.kp:.4f},{self.ki:.4f},{self.kd:.4f},{self.kb:.4f},{self.tf:.4f}"
+            )
+            return
+
         if command == "TUNE STOP":
             if self.tuning:
                 self.tuning = False
@@ -173,8 +180,9 @@ class MotorSimulatorSerial:
             self.kb = clamp(val, KB_MIN, KB_MAX)
         elif key == "TF":
             self.tf = clamp(val, TF_MIN, TF_MAX)
-            self.d_filt = 0.0
-            self.prev_meas = self.rpm
+            if not self.pid_mode:
+                self.d_filt = 0.0
+                self.prev_meas = self.rpm
         elif key == "SP":
             self.setpoint = clamp(val, RPM_MIN, RPM_MAX)
             if not self.pid_mode:
@@ -198,7 +206,7 @@ class MotorSimulatorSerial:
     def _update(self, dt):
         if self.tuning:
             self.saturated = False
-            hyst = max(3.0, self.tuning_setpoint * 0.04)
+            hyst = max(6.0, self.tuning_setpoint * 0.08)
             if self.relay_high and self.rpm >= self.tuning_setpoint + hyst:
                 self.relay_high = False
                 self.output_pct = 0
@@ -228,8 +236,8 @@ class MotorSimulatorSerial:
             target = 0.0
             self.output_pct = 0
 
-        target_rpm = clamp(target * 1.25, -float(RPM_MAX), float(RPM_MAX))
-        tau = 0.35
+        target_rpm = clamp(target * 4.0, -float(RPM_MAX), float(RPM_MAX))
+        tau = 0.50
         self.rpm += (target_rpm - self.rpm) * (dt / tau)
         self.rpm = clamp(self.rpm, -float(RPM_MAX), float(RPM_MAX))
         self.output_pct = int(round(target))
@@ -239,8 +247,9 @@ class MotorSimulatorSerial:
         measured_rpm = clamp(self.rpm + noise, -float(RPM_MAX), float(RPM_MAX))
 
         self.sim_elapsed_ms += int(round(dt * 1000))
+        self.seq += 1
         displayed_setpoint = self.tuning_setpoint if self.tuning else self.setpoint
         sat_flag = 1 if (self.pid_mode and not self.tuning and self.saturated) else 0
         self._append_line(
-            f"T,{self.sim_elapsed_ms},{displayed_setpoint:.1f},{measured_rpm:.2f},{self.output_pct},{sat_flag}"
+            f"T,{self.sim_elapsed_ms},{displayed_setpoint:.1f},{measured_rpm:.2f},{self.output_pct},{sat_flag},{self.seq}"
         )
