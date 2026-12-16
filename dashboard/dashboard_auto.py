@@ -1,42 +1,46 @@
-import sys
-import math
-import time
-from collections import deque
+"""Unified PID Motor DC Dashboard (Live PID + Anti-Windup + D-Filter + Auto-Tuning)."""
 
-import serial
-import serial.tools.list_ports
-import pyqtgraph as pg
+import argparse
+from collections import deque
+import math
+import sys
+import time
+
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QComboBox, QPushButton, QLabel, QDoubleSpinBox, QSpinBox, QMessageBox
-)
+from PySide6.QtWidgets import QApplication, QMessageBox, QVBoxLayout, QWidget
 
 if __package__:
+    from .config import (
+        PID_GAIN_MAX, POLL_INTERVAL_MS, RPM_MIN,
+        TUNE_MAX_RPM, TUNE_MAX_SECONDS, TUNE_MIN_RPM, WINDOW,
+    )
+    from .panels import AutoTunePanel, ConnectionBar, PidControlPanel, TelemetryPlotPanel
     from .relay_autotune import RelayTuneAnalysis
+    from .serial_client import SerialClient
 else:
+    from config import (
+        PID_GAIN_MAX, POLL_INTERVAL_MS, RPM_MIN,
+        TUNE_MAX_RPM, TUNE_MAX_SECONDS, TUNE_MIN_RPM, WINDOW,
+    )
+    from panels import AutoTunePanel, ConnectionBar, PidControlPanel, TelemetryPlotPanel
     from relay_autotune import RelayTuneAnalysis
-
-BAUD = 115200
-WINDOW = 500            # 500 sampel x 20 ms = 10 detik terakhir
-TUNE_MAX_SECONDS = 90
-TUNE_MAX_RPM = 200
-TUNE_MIN_RPM = 30
-TUNE_MIN_PWM = 10
-TUNE_MAX_PWM = 120
+    from serial_client import SerialClient
 
 
 class Dashboard(QWidget):
-    def __init__(self):
+    def __init__(self, simulator=False):
         super().__init__()
+        self.simulator_mode = simulator
         self.setWindowTitle("PID Motor DC - Dashboard")
-        self.ser = None
-        self.buf = b""
+
+        self.client = SerialClient()
         self.telemetry_seen = False
+        self.connected_at = None
         self.t = deque(maxlen=WINDOW)
         self.sp = deque(maxlen=WINDOW)
         self.rpm = deque(maxlen=WINDOW)
         self.t0 = None
+
         self.tuning = False
         self.tune_acknowledged = False
         self.tuning_started = None
@@ -48,116 +52,80 @@ class Dashboard(QWidget):
         self.tuning_pwm = 80
 
         root = QVBoxLayout(self)
+        self.connBar = ConnectionBar()
+        self.pidPanel = PidControlPanel()
+        self.tunePanel = AutoTunePanel()
+        self.plotPanel = TelemetryPlotPanel()
 
-        # --- baris koneksi ---
-        row = QHBoxLayout()
-        self.cbPort = QComboBox()
-        btnRefresh = QPushButton("Refresh")
-        self.btnConn = QPushButton("Connect")
-        self.lblStatus = QLabel("Belum terhubung")
-        row.addWidget(QLabel("Port:"))
-        row.addWidget(self.cbPort)
-        row.addWidget(btnRefresh)
-        row.addWidget(self.btnConn)
-        row.addWidget(self.lblStatus, 1)
-        root.addLayout(row)
+        root.addWidget(self.connBar)
+        root.addWidget(self.pidPanel)
+        root.addWidget(self.tunePanel)
+        root.addWidget(self.plotPanel, 1)
 
-        # --- parameter PID ---
-        grid = QGridLayout()
-        self.kp = QDoubleSpinBox(); self.kp.setDecimals(3); self.kp.setRange(0, 100); self.kp.setSingleStep(0.1); self.kp.setValue(0.5)
-        self.ki = QDoubleSpinBox(); self.ki.setDecimals(3); self.ki.setRange(0, 100); self.ki.setSingleStep(0.1); self.ki.setValue(1.0)
-        self.kd = QDoubleSpinBox(); self.kd.setDecimals(3); self.kd.setRange(0, 100); self.kd.setSingleStep(0.01); self.kd.setValue(0.0)
-        self.spBox = QSpinBox(); self.spBox.setRange(-3000, 3000); self.spBox.setSingleStep(10); self.spBox.setValue(0)
-        for i, (name, w) in enumerate([("Kp", self.kp), ("Ki", self.ki), ("Kd", self.kd), ("Setpoint (RPM)", self.spBox)]):
-            grid.addWidget(QLabel(name), 0, i)
-            grid.addWidget(w, 1, i)
-        root.addLayout(grid)
+        # Direct aliases for convenience and readability
+        self.cbPort = self.connBar.cbPort
+        self.btnConn = self.connBar.btnConn
+        self.lblStatus = self.connBar.lblStatus
 
-        # --- tombol aksi ---
-        row2 = QHBoxLayout()
-        self.btnApply = QPushButton("Apply PID + SP")
-        # btnStart = QPushButton("START (mode PID)")
-        btnStop = QPushButton("STOP")
-        btnStop.setStyleSheet("background:#c0392b;color:white;font-weight:bold;")
-        row2.addWidget(self.btnApply)
-        # row2.addWidget(btnStart)
-        row2.addWidget(btnStop)
-        root.addLayout(row2)
+        self.kp = self.pidPanel.kp
+        self.ki = self.pidPanel.ki
+        self.kd = self.pidPanel.kd
+        self.kb = self.pidPanel.kb
+        self.tf = self.pidPanel.tf
+        self.spControl = self.pidPanel.spControl
+        self.btnApply = self.pidPanel.btnApply
+        self.btnStart = self.pidPanel.btnStart
+        self.btnStop = self.pidPanel.btnStop
+        self.lblRpm = self.pidPanel.lblRpm
 
-        # --- relay auto-tuning ---
-        tuneRow = QHBoxLayout()
-        self.tunePwm = QSpinBox()
-        self.tunePwm.setRange(TUNE_MIN_PWM, TUNE_MAX_PWM)
-        self.tunePwm.setValue(self.tuning_pwm)
-        self.btnTune = QPushButton("AUTO TUNING")
-        self.btnCancelTune = QPushButton("Cancel Tuning")
-        self.btnCancelTune.setEnabled(False)
-        self.lblTuneStatus = QLabel("Idle")
-        self.lblTuneResult = QLabel("Belum ada hasil tuning")
-        tuneRow.addWidget(self.btnTune)
-        tuneRow.addWidget(self.btnCancelTune)
-        tuneRow.addWidget(QLabel("Relay high PWM (10..120):"))
-        tuneRow.addWidget(self.tunePwm)
-        tuneRow.addWidget(QLabel("Tuning:"))
-        tuneRow.addWidget(self.lblTuneStatus, 1)
-        root.addLayout(tuneRow)
-        resultRow = QHBoxLayout()
-        self.btnApplyTune = QPushButton("Apply Parameters")
-        self.btnDiscardTune = QPushButton("Discard")
-        self.btnApplyTune.setEnabled(False)
-        self.btnDiscardTune.setEnabled(False)
-        self.btnTune.setEnabled(False)
-        resultRow.addWidget(self.lblTuneResult, 1)
-        resultRow.addWidget(self.btnApplyTune)
-        resultRow.addWidget(self.btnDiscardTune)
-        root.addLayout(resultRow)
+        self.tunePwm = self.tunePanel.tunePwm
+        self.btnTune = self.tunePanel.btnTune
+        self.btnCancelTune = self.tunePanel.btnCancelTune
+        self.lblTuneStatus = self.tunePanel.lblTuneStatus
+        self.lblTuneResult = self.tunePanel.lblTuneResult
+        self.btnApplyTune = self.tunePanel.btnApplyTune
+        self.btnDiscardTune = self.tunePanel.btnDiscardTune
 
-        # --- tampilan RPM ---
-        self.lblRpm = QLabel("RPM: -")
-        self.lblRpm.setStyleSheet("font-size:28px;font-weight:bold;")
-        root.addWidget(self.lblRpm)
+        self.plot = self.plotPanel.plot
+        self.cSp = self.plotPanel.cSp
+        self.cRpm = self.plotPanel.cRpm
+        self.cTune = self.plotPanel.cTune
 
-        # --- grafik ---
-        self.plot = pg.PlotWidget()
-        self.plot.setLabel("left", "RPM")
-        self.plot.setLabel("bottom", "Waktu (s)")
-        self.plot.showGrid(x=True, y=True)
-        self.plot.addLegend()
-        self.cSp = self.plot.plot(pen=pg.mkPen("y", width=2, style=pg.QtCore.Qt.DashLine), name="Setpoint")
-        self.cRpm = self.plot.plot(pen=pg.mkPen("c", width=2), name="RPM")
-        self.cTune = self.plot.plot(pen=pg.mkPen("#e67e22", width=2), name="Respons tuning")
-        root.addWidget(self.plot, 1)
-
-        # --- sinyal ---
-        btnRefresh.clicked.connect(self.refreshPorts)
+        # --- signals ---
+        self.connBar.btnRefresh.clicked.connect(self.refreshPorts)
         self.btnConn.clicked.connect(self.toggleConnect)
+
         self.btnApply.clicked.connect(self.applyAll)
-        # btnStart.clicked.connect(self.start)
-        btnStop.clicked.connect(self.stop)
+        self.btnStart.clicked.connect(self.start)
+        self.btnStop.clicked.connect(self.stop)
+
+        self.spControl.setpointSent.connect(self.sendSetpoint)
+        self.kp.valueChanged.connect(lambda v: self._send_param("KP", v, 4))
+        self.ki.valueChanged.connect(lambda v: self._send_param("KI", v, 4))
+        self.kd.valueChanged.connect(lambda v: self._send_param("KD", v, 4))
+        self.kb.valueChanged.connect(lambda v: self._send_param("KB", v, 4))
+        self.tf.valueChanged.connect(lambda v: self._send_param("TF", v, 4))
+
         self.btnTune.clicked.connect(self.start_tuning)
         self.btnCancelTune.clicked.connect(self.cancel_tuning)
         self.btnApplyTune.clicked.connect(self.apply_tuning_result)
         self.btnDiscardTune.clicked.connect(self.discard_tuning_result)
-         # live tuning: setiap perubahan nilai langsung dikirim ke board
-        for w in (self.kp, self.ki, self.kd, self.spBox):
-            w.setKeyboardTracking(False)   # kirim saat Enter / panah / klik di luar
-            w.valueChanged.connect(self.applyAll)
 
-        # polling serial tiap 20 ms (cukup untuk telemetri 50 Hz)
+        # Polling serial at 50 Hz
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll)
-        self.timer.start(20)
+        self.timer.start(POLL_INTERVAL_MS)
 
         self.refreshPorts()
 
     # ---------- koneksi ----------
     def refreshPorts(self):
         self.cbPort.clear()
-        for p in serial.tools.list_ports.comports():
-            self.cbPort.addItem(p.device)
+        for port in self.client.list_ports(self.simulator_mode):
+            self.cbPort.addItem(port)
 
     def toggleConnect(self):
-        if self.ser:
+        if self.client.is_connected:
             if self.tuning:
                 try:
                     self.send("STOP")
@@ -165,44 +133,85 @@ class Dashboard(QWidget):
                 except Exception as e:
                     self.lblStatus.setText(f"Error serial saat Stop: {e}")
                     self._set_tuning_state("Failed", "gagal menghentikan tuning")
-            self.ser.close()
-            self.ser = None
+            self.client.disconnect()
             self.btnConn.setText("Connect")
             self.lblStatus.setText("Terputus")
             self.telemetry_seen = False
+            self.connected_at = None
+            self.pidPanel.reset_indicators()
             self._set_tuning_state("Idle")
             return
+
+        port_name = self.cbPort.currentText()
+        if not port_name:
+            self.lblStatus.setText("Pilih port terlebih dahulu")
+            return
         try:
-            self.ser = serial.Serial(self.cbPort.currentText(), BAUD, timeout=0)
+            mode = self.client.connect(port_name)
+            self.connected_at = time.monotonic()
+            if mode == "simulator":
+                self.lblStatus.setText("Terhubung (SIMULATOR motor DC)")
+            else:
+                self.lblStatus.setText("Terhubung (tunggu ~2 s, board reset)")
             self.btnConn.setText("Disconnect")
-            self.lblStatus.setText("Terhubung (tunggu ~2 s, board reset)")
             self.telemetry_seen = False
             self._set_tuning_state("Idle")
-            self.t.clear(); self.sp.clear(); self.rpm.clear()
+            self.t.clear()
+            self.sp.clear()
+            self.rpm.clear()
             self.t0 = None
-            self.buf = b""
+            self.cSp.setData([], [])
+            self.cRpm.setData([], [])
+            self.cTune.setData([], [])
+            self.pidPanel.reset_indicators()
         except Exception as e:
             self.lblStatus.setText(f"Gagal: {e}")
 
     def closeEvent(self, event):
+        self.timer.stop()
         if self.tuning:
             try:
                 self.send("STOP")
             except Exception as e:
                 self.lblStatus.setText(f"Error serial saat menutup tuning: {e}")
-        if self.ser:
-            self.ser.close()
-            self.ser = None
+        self.client.disconnect()
         event.accept()
 
-    def send(self, cmd):
-        if self.ser:
-            try:
-                self.ser.write((cmd + "\n").encode())
-            except Exception as e:
-                self.lblStatus.setText(f"Error serial: {e}")
-                raise
+    def _handle_serial_error(self, message):
+        """Disconnect cleanly on fatal serial error so UI never freezes or spams tracebacks."""
+        was_tuning = self.tuning
+        self.client.disconnect()
+        self.btnConn.setText("Connect")
+        self.telemetry_seen = False
+        self.connected_at = None
+        self.pidPanel.reset_indicators()
+        if was_tuning:
+            self._set_tuning_state("Failed", "koneksi serial terputus")
+        else:
+            self._set_tuning_state("Idle")
+        self.lblStatus.setText(f"Koneksi terputus ({message})")
 
+    def send(self, cmd):
+        self.send_batch([cmd])
+
+    def send_batch(self, cmds):
+        if self.client.is_connected and cmds:
+            try:
+                self.client.send_batch(cmds)
+            except Exception as e:
+                self._handle_serial_error(e)
+
+    def _send_param(self, prefix, value, decimals=4):
+        if self.tuning or not self.client.is_connected or not self.telemetry_seen:
+            return
+        self.send(f"{prefix} {value:.{decimals}f}")
+
+    def sendSetpoint(self, value):
+        if self.tuning or not self.client.is_connected or not self.telemetry_seen:
+            return
+        self.send(f"SP {int(value)}")
+
+    # ---------- state auto-tuning ----------
     def _set_tuning_state(self, state, detail=""):
         self.tuning = state == "Tuning"
         self.lblTuneStatus.setText(state + (f": {detail}" if detail else ""))
@@ -221,25 +230,22 @@ class Dashboard(QWidget):
         else:
             self.lblTuneStatus.setStyleSheet("")
 
-        self.btnTune.setEnabled(
-            not self.tuning and self.ser is not None and self.telemetry_seen
-        )
+        connected_ready = self.client.is_connected and self.telemetry_seen
+        self.btnTune.setEnabled(not self.tuning and connected_ready)
         self.btnCancelTune.setEnabled(self.tuning)
         has_result = self.tuning_result is not None
-        self.btnApplyTune.setEnabled(
-            has_result and not self.tuning and self.ser is not None and self.telemetry_seen
-        )
+        self.btnApplyTune.setEnabled(has_result and not self.tuning and connected_ready)
         self.btnDiscardTune.setEnabled(has_result and not self.tuning)
-        for widget in (self.kp, self.ki, self.kd, self.spBox, self.tunePwm):
-            widget.setEnabled(not self.tuning)
-        if hasattr(self, "btnApply"):
-            self.btnApply.setEnabled(not self.tuning)
+
+        waiting_for_board = self.client.is_connected and not self.telemetry_seen
+        self.pidPanel.set_controls_enabled(not self.tuning and not waiting_for_board)
+        self.tunePwm.setEnabled(not self.tuning)
 
     def start_tuning(self):
-        if not self.ser or not self.telemetry_seen or self.tuning:
+        if not self.client.is_connected or not self.telemetry_seen or self.tuning:
             self.lblTuneStatus.setText("Failed: tunggu koneksi dan telemetri board")
             return
-        setpoint = self.spBox.value()
+        setpoint = self.spControl.value()
         if not TUNE_MIN_RPM <= setpoint <= TUNE_MAX_RPM:
             QMessageBox.warning(
                 self,
@@ -258,39 +264,21 @@ class Dashboard(QWidget):
         self.last_tuning_telemetry = self.tuning_started
         self.tune_acknowledged = False
         self._set_tuning_state("Tuning")
-        try:
-            self.send(f"TUNE START {setpoint} {self.tuning_pwm}")
-        except Exception as e:
-            self.lblStatus.setText(f"Error serial: {e}")
+        self.send(f"TUNE START {setpoint} {self.tuning_pwm}")
+        if not self.client.is_connected:
             self._set_tuning_state("Failed", "gagal mengirim perintah")
-            return
 
     def cancel_tuning(self):
-        if self.tuning:
-            try:
-                self.send("TUNE STOP")
-            except Exception as e:
-                try:
-                    self.send("STOP")
-                except Exception as stop_error:
-                    self.lblStatus.setText(f"Error serial saat Stop: {stop_error}")
-                self._set_tuning_state("Failed", "gagal mengirim Cancel")
-                self.lblTuneResult.setText(
-                    f"Tuning gagal: perintah Cancel tidak terkirim ({e})."
-                )
-                return
-            self._set_tuning_state("Idle", "dibatalkan")
-            self.cTune.setData([], [])
+        if not self.tuning:
+            return
+        self.send("TUNE STOP")
+        if not self.client.is_connected:
+            return
+        self._set_tuning_state("Idle", "dibatalkan")
+        self.cTune.setData([], [])
 
     def _finish_tuning_failed(self, reason):
-        try:
-            self.send("TUNE STOP")
-        except Exception as e:
-            self.lblStatus.setText(f"Error serial saat menghentikan tuning: {e}")
-            try:
-                self.send("STOP")
-            except Exception as stop_error:
-                self.lblStatus.setText(f"Error serial saat Stop: {stop_error}")
+        self.send("TUNE STOP")
         self._set_tuning_state("Failed", reason)
         self.lblTuneResult.setText(f"Tuning gagal: {reason}. Parameter PID tidak diubah.")
         self.cTune.setData([], [])
@@ -322,8 +310,10 @@ class Dashboard(QWidget):
         result = self.tuning_analysis.add_sample(timestamp, rpm)
         if result is None:
             return
-        if any(result[key] > 100 for key in ("kp", "ki", "kd")):
-            self._finish_tuning_failed("gain hasil di luar rentang dashboard (0..100)")
+        if any(result[key] > PID_GAIN_MAX for key in ("kp", "ki", "kd")):
+            self._finish_tuning_failed(
+                f"gain hasil di luar rentang dashboard (0..{int(PID_GAIN_MAX)})"
+            )
             return
 
         self.tuning_result = result
@@ -334,17 +324,12 @@ class Dashboard(QWidget):
             f"Kp={result['kp']:.3f} | Ki={result['ki']:.3f} | "
             f"Kd={result['kd']:.3f} | Waktu={duration:.1f} s | Berhasil"
         )
-        try:
-            self.send("TUNE STOP")
-        except Exception as e:
+        self.send("TUNE STOP")
+        if not self.client.is_connected:
             self.tuning_result = None
-            try:
-                self.send("STOP")
-            except Exception as stop_error:
-                self.lblStatus.setText(f"Error serial saat Stop: {stop_error}")
             self._set_tuning_state("Failed", "gagal menghentikan relay")
             self.lblTuneResult.setText(
-                f"Tuning gagal: relay tidak dapat dihentikan ({e}); parameter tidak diterapkan."
+                "Tuning gagal: relay tidak dapat dihentikan; parameter tidak diterapkan."
             )
 
     def _handle_firmware_status(self, line):
@@ -360,25 +345,30 @@ class Dashboard(QWidget):
                 )
                 self.cTune.setData([], [])
 
-    # ---------- aksi ----------
-    # def applyAll(self):
-    #     self.send(f"KP {self.kp.value():.4f}")
-    #     self.send(f"KI {self.ki.value():.4f}")
-    #     self.send(f"KD {self.kd.value():.4f}")
-    #     self.send(f"SP {self.spBox.value()}")
+    # ---------- aksi PID ----------
+    def _pid_commands(self, include_sp=True, reset_state=False):
+        cmds = [
+            f"KP {self.kp.value():.4f}",
+            f"KI {self.ki.value():.4f}",
+            f"KD {self.kd.value():.4f}",
+            f"KB {self.kb.value():.4f}",
+            f"TF {self.tf.value():.4f}",
+        ]
+        if reset_state:
+            cmds.append("RST")
+        if include_sp:
+            cmds.append(f"SP {self.spControl.value()}")
+        return cmds
 
     def applyAll(self, *_):
-        if self.tuning:
+        if self.tuning or not self.client.is_connected or not self.telemetry_seen:
             return
-        self.send(f"KP {self.kp.value():.4f}")
-        self.send(f"KI {self.ki.value():.4f}")
-        self.send(f"KD {self.kd.value():.4f}")
-        self.send(f"SP {self.spBox.value()}")   # SP otomatis mengaktifkan PID
+        self.send_batch(self._pid_commands(include_sp=True))
 
     def apply_tuning_result(self):
         if not self.tuning_result:
             return
-        if not self.ser or not self.telemetry_seen:
+        if not self.client.is_connected or not self.telemetry_seen:
             QMessageBox.warning(
                 self, "Board tidak terhubung",
                 "Hubungkan board sebelum menerapkan parameter.",
@@ -393,7 +383,7 @@ class Dashboard(QWidget):
             widget.blockSignals(True)
             widget.setValue(value)
             widget.blockSignals(False)
-        self.applyAll()
+        self.send_batch(self._pid_commands(include_sp=True, reset_state=True))
         self.lblTuneResult.setText(self.lblTuneResult.text() + " | Parameter diterapkan")
         self.tuning_result = None
         self._set_tuning_state("Completed")
@@ -403,84 +393,96 @@ class Dashboard(QWidget):
         self._set_tuning_state("Idle", "hasil dibuang")
         self.lblTuneResult.setText("Hasil tuning dibuang; parameter PID tidak berubah.")
         self.cTune.setData([], [])
-        
+
     def start(self):
-        self.applyAll()
-        self.send("MODE 1")
+        if self.tuning or not self.client.is_connected or not self.telemetry_seen:
+            return
+        cmds = self._pid_commands(include_sp=True)
+        cmds.append("MODE 1")
+        self.send_batch(cmds)
 
     def stop(self):
         was_tuning = self.tuning
-        try:
-            self.send("STOP")
-        except Exception as e:
-            self.lblStatus.setText(f"Error serial saat Stop: {e}")
-            if was_tuning:
-                self._set_tuning_state("Failed", "gagal mengirim Stop")
-        else:
-            if was_tuning:
-                self._set_tuning_state("Idle", "dihentikan")
-                self.cTune.setData([], [])
-        self.spBox.blockSignals(True)           # jangan memicu applyAll lagi
-        self.spBox.setValue(0)
-        self.spBox.blockSignals(False)
-
-
-    # def stop(self):
-    #     self.send("STOP")
+        self.send("STOP")
+        if was_tuning and self.client.is_connected:
+            self._set_tuning_state("Idle", "dihentikan")
+            self.cTune.setData([], [])
+        self.spControl.set_value_silent(RPM_MIN)
 
     # ---------- baca telemetri ----------
     def poll(self):
-        if not self.ser:
+        if not self.client.is_connected:
             return
+
+        tx_err = self.client.pop_error()
+        if tx_err:
+            self._handle_serial_error(tx_err)
+            return
+
         try:
-            n = self.ser.in_waiting
-            if n:
-                self.buf += self.ser.read(n)
+            samples, statuses = self.client.poll()
         except Exception as e:
-            self.lblStatus.setText(f"Error serial: {e}")
+            self._handle_serial_error(e)
             return
 
-        updated = False
-        while b"\n" in self.buf:
-            line, self.buf = self.buf.split(b"\n", 1)
-            parts = line.decode(errors="ignore").strip().split(",")
-            if parts[0] in ("A", "F"):
-                self._handle_firmware_status(",".join(parts))
-                continue
-            if len(parts) == 5 and parts[0] == "T":
-                try:
-                    ms = float(parts[1]) / 1000.0
-                    sp = float(parts[2])
-                    rpm = float(parts[3])
-                except ValueError:
-                    continue
-                if self.t0 is None:
-                    self.t0 = ms
-                self.t.append(ms - self.t0)
-                self.sp.append(sp)
-                self.rpm.append(rpm)
-                self.telemetry_seen = True
-                if not self.tuning:
-                    self.btnTune.setEnabled(True)
-                    self.btnApplyTune.setEnabled(self.tuning_result is not None)
-                    self.btnDiscardTune.setEnabled(self.tuning_result is not None)
-                updated = True
-                self._handle_tuning_sample(ms - self.t0, rpm)
+        for status_line in statuses:
+            self._handle_firmware_status(status_line)
 
-        if updated:
+        last_sample = None
+        first_telemetry = False
+        for sample in samples:
+            if self.t0 is None:
+                self.t0 = sample.time_s
+            rel_t = sample.time_s - self.t0
+            self.t.append(rel_t)
+            self.sp.append(sample.setpoint)
+            self.rpm.append(sample.rpm)
+            if not self.telemetry_seen:
+                first_telemetry = True
+            self.telemetry_seen = True
+            last_sample = sample
+            self._handle_tuning_sample(rel_t, sample.rpm)
+
+        if first_telemetry and not self.tuning:
+            self._set_tuning_state("Idle")
+
+        if last_sample is not None:
             self.cSp.setData(list(self.t), list(self.sp))
             self.cRpm.setData(list(self.t), list(self.rpm))
-            self.lblRpm.setText(f"RPM: {self.rpm[-1]:.0f}")
+            self.pidPanel.update_indicators(last_sample.rpm, last_sample.pwm, last_sample.saturated)
             if not self.tuning:
+                self.spControl.sync_from_hardware(last_sample.setpoint)
                 self.lblStatus.setText("Terhubung")
+        elif (
+            not self.telemetry_seen
+            and not self.client.is_simulator
+            and self.connected_at is not None
+            and time.monotonic() - self.connected_at > 4.0
+        ):
+            self.lblStatus.setText(
+                "Belum ada telemetri! Periksa port COM & pastikan SERIAL_MODE 2 ter-upload."
+            )
 
         if self.tuning and time.monotonic() - self.last_tuning_telemetry > 1.5:
             self._finish_tuning_failed("telemetri/sensor terputus")
 
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="PID Motor DC Dashboard")
+    parser.add_argument(
+        "--sim",
+        "--simulator",
+        action="store_true",
+        help="Jalankan dengan motor DC virtual; tidak memerlukan firmware atau motor.",
+    )
+    args = parser.parse_args(argv)
+
+    app = QApplication([sys.argv[0]])
+    window = Dashboard(simulator=args.sim)
+    window.resize(940, 680)
+    window.show()
+    return app.exec()
+
+
 if __name__ == "__main__":
-    app = QApplication(sys.argv)
-    w = Dashboard()
-    w.resize(900, 600)
-    w.show()
-    sys.exit(app.exec())
+    sys.exit(main())

@@ -1,7 +1,9 @@
 import math
 import unittest
+import time
 
 from relay_autotune import RelayTuneAnalysis
+from motor_simulator import MotorSimulatorSerial
 
 
 class RelayTuneAnalysisTests(unittest.TestCase):
@@ -27,6 +29,25 @@ class RelayTuneAnalysisTests(unittest.TestCase):
             result = analyzer.add_sample(index * 0.02, 90)
 
         self.assertIsNone(result)
+
+    def test_virtual_motor_generates_relay_telemetry(self):
+        simulator = MotorSimulatorSerial()
+        simulator.write(b"TUNE START 90 80")
+
+        data = bytearray()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            while simulator.in_waiting:
+                data.extend(simulator.read(4096))
+            time.sleep(0.020)
+
+        text = data.decode(errors="ignore")
+        telemetry_lines = [
+            line for line in text.splitlines()
+            if line.startswith("T,")
+        ]
+        self.assertIn("A,TUNING", text)
+        self.assertGreater(len(telemetry_lines), 300)
 
 
 if __name__ == "__main__":

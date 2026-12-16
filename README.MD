@@ -68,6 +68,18 @@ python dashboard/dashboard_auto.py
 
 ### Auto-Tuning
 
+#### Simulasi tanpa motor atau firmware
+
+```bash
+python dashboard/dashboard_auto.py --sim
+```
+
+Pilih port **SIMULATOR**, tekan **Connect**, atur setpoint 30–200 RPM, lalu
+mulai **AUTO TUNING**. Simulator memakai model motor DC orde pertama dan encoder
+virtual, sehingga telemetri, relay, grafik, status, dan tombol Apply/Discard
+dapat diuji tanpa perangkat keras. Mode ini tidak mengubah alur normal dashboard
+atau mengirim perintah ke firmware.
+
 1. Hubungkan dashboard setelah firmware `SERIAL_MODE 2` berjalan dan tunggu
    telemetri masuk.
 2. Atur setpoint positif antara **30–200 RPM**. Relay PWM dapat dipilih antara

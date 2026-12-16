@@ -67,9 +67,21 @@ unsigned long lastTUpdate = 0;
 unsigned long sampleNo = 0;
 
 // ================= PID =================
+const float RPM_MIN      = 0.0f;
+const float RPM_MAX      = 200.0f;
+const float PID_GAIN_MIN = 0.0f;
+const float PID_GAIN_MAX = 100.0f;
+const float KB_MIN       = 0.0f;
+const float KB_MAX       = 25.0f;
+const float TF_MIN       = 0.0f;
+const float TF_MAX       = 2.0f;
+
 volatile float Kp = 0.3f, Ki = 0.5f, Kd = 0.0f;
+volatile float Kb = 1.0f;            // Back-Calculation anti-windup gain (1/s)
+volatile float Tf = 0.05f;           // First-order derivative LPF time constant (s)
 volatile float setpointRpm = 0;
 volatile bool  pidMode  = false;     // false = knob->PWM, true = PID
+volatile bool  pidSaturated = false; // true saat output PWM mencapai batas +/-255
 volatile bool  ctrlTick = false;     // flag telemetri
 volatile float rpmFilt  = 0;
 volatile int   pidOut   = 0;
@@ -84,7 +96,7 @@ volatile float tuneSetpointRpm = 0;
 volatile bool tuneSavedPidMode = false;
 volatile float tuneSavedSetpointRpm = 0;
 
-const float TUNE_MAX_RPM = 200.0f;
+const float TUNE_MAX_RPM = RPM_MAX;
 const int TUNE_MIN_PWM = 10;
 const int TUNE_MAX_PWM = 120;
 const uint16_t TUNE_TIMEOUT_TICKS = 4500;  // 90 s at 50 Hz
@@ -93,27 +105,53 @@ const uint16_t TUNE_SENSOR_TIMEOUT_TICKS = 100;  // 2 s without encoder pulses
 const float TS = 0.02f;              // 20 ms (50 Hz)
 const int   SP_STEP = 10;            // 1 klik knob = 10 RPM (mode PID)
 
-float integ = 0, prevMeas = 0;
+float integ = 0.0f, prevMeas = 0.0f, dFilt = 0.0f;
 long  lastCtrlCount = 0;
 
 void applyMotor(int pwm);
+
+static inline float clampFloat(float v, float lo, float hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+// Reset state internal PID agar transisi mode / pasca auto-tuning mulus
+static inline void resetPidState() {
+  integ = 0.0f;
+  dFilt = 0.0f;
+  prevMeas = rpmFilt;
+  pidSaturated = false;
+}
+
+static bool parseFloatStrict(const char *str, float *out) {
+  if (!str || !*str) return false;
+  char *endptr = NULL;
+  float val = (float)strtod(str, &endptr);
+  if (endptr == str) return false;
+  while (*endptr == ' ' || *endptr == '\t') endptr++;
+  if (*endptr != 0 || !isfinite(val)) return false;
+  *out = val;
+  return true;
+}
 
 void finishTune(uint8_t event) {
   if (!tuningActive) return;
   tuningActive = false;
   tuneEvent = event;
-  integ = 0;
-  prevMeas = rpmFilt;
+  resetPidState();
   if (event == 2 || event == 3 || event == 4) {
     setpointRpm = 0;
     pidMode = false;
+    pidOut = 0;
     tuneForceStop = true;
     lastPwm = 9999;
     applyMotor(0);
   } else {
-    setpointRpm = tuneSavedSetpointRpm;
+    setpointRpm = clampFloat(tuneSavedSetpointRpm, RPM_MIN, RPM_MAX);
     pidMode = tuneSavedPidMode;
     if (!pidMode) {
+      pidOut = 0;
       lastPwm = 9999;
       applyMotor(0);
     }
@@ -132,6 +170,8 @@ void TC1_Handler() {
   rpmFilt += 0.3f * (rpm - rpmFilt);          // low-pass
 
   if (tuningActive) {
+    // Mode relay feedback murni: terisolasi dari anti-windup dan filter D
+    pidSaturated = false;
     tuneElapsedTicks++;
     if (tuneElapsedTicks >= TUNE_TIMEOUT_TICKS) {
       finishTune(3);  // tuning timeout
@@ -155,24 +195,37 @@ void TC1_Handler() {
   }
 
   if (!pidMode) {                              // open loop: reset state PID
-    integ = 0;
-    prevMeas = rpmFilt;
+    resetPidState();
+    pidOut = 0;
     ctrlTick = true;
     return;
   }
 
-  float e     = setpointRpm - rpmFilt;
-  float dTerm = -(rpmFilt - prevMeas) / TS;    // derivative on measurement
+  float e    = setpointRpm - rpmFilt;
+
+  // Derivative on measurement (tanpa derivative kick saat setpoint berubah)
+  float dRaw = -(rpmFilt - prevMeas) / TS;
   prevMeas = rpmFilt;
 
-  float uRaw = Kp * e + integ + Kd * dTerm;
-  float u    = constrain(uRaw, -255.0f, 255.0f);
+  // First-order low-pass filter pada D: Tf * d(dFilt)/dt + dFilt = dRaw
+  float tfLocal = Tf;
+  float alpha = (tfLocal <= 0.0f) ? 1.0f : (TS / (tfLocal + TS));
+  dFilt += alpha * (dRaw - dFilt);
 
-  // anti-windup
-  if (u == uRaw || (uRaw > 255 && e < 0) || (uRaw < -255 && e > 0)) {
+  float uRaw = Kp * e + integ + Kd * dFilt;
+  float u    = clampFloat(uRaw, -255.0f, 255.0f);
+
+  // Deteksi saturasi PWM (+/-255 = 100% duty cycle)
+  pidSaturated = (u != uRaw) || (fabsf(uRaw) >= 255.0f);
+
+  // Anti-windup Back Calculation (dengan fallback kondisional jika Kb == 0)
+  float kbLocal = Kb;
+  if (kbLocal > 0.0f) {
+    integ += (Ki * e + kbLocal * (u - uRaw)) * TS;
+  } else if (!pidSaturated || (uRaw > 255.0f && e < 0.0f) || (uRaw < -255.0f && e > 0.0f)) {
     integ += Ki * e * TS;
-    integ = constrain(integ, -255.0f, 255.0f);
   }
+  integ = clampFloat(integ, -255.0f, 255.0f);
 
   pidOut = (int)u;
   applyMotor(pidOut);
@@ -196,8 +249,14 @@ void parseCmd(char *s) {
       return;
     }
     *separator = 0;
-    float requestedSetpoint = atof(args);
-    int requestedPwm = atoi(separator + 1);
+    float requestedSetpoint = 0.0f;
+    float requestedPwmFloat = 0.0f;
+    if (!parseFloatStrict(args, &requestedSetpoint) ||
+        !parseFloatStrict(separator + 1, &requestedPwmFloat)) {
+      tuneEvent = 6;
+      return;
+    }
+    int requestedPwm = (int)lroundf(requestedPwmFloat);
     if (tuningActive || !isfinite(requestedSetpoint) ||
         requestedSetpoint < 30.0f ||
         requestedSetpoint > TUNE_MAX_RPM ||
@@ -213,47 +272,81 @@ void parseCmd(char *s) {
     tuneRelayHigh = true;
     tuneElapsedTicks = 0;
     tuneNoPulseTicks = 0;
-    integ = 0;
-    prevMeas = rpmFilt;
+    resetPidState();
     setpointRpm = requestedSetpoint;
     pidMode = false;
+    pidOut = 0;
     tuneEvent = 1;
     tuningActive = true;
     interrupts();
     return;
   }
 
-  char *sp = strchr(s, ' ');
-  if (sp) { *sp = 0; v = atof(sp + 1); }
-
   if (tuningActive && strcmp(s, "STOP")) return;
 
-  if      (!strcmp(s, "KP"))   Kp = v;
-  else if (!strcmp(s, "KI"))   Ki = v;
-  else if (!strcmp(s, "KD"))   Kd = v;
-  else if (!strcmp(s, "SP")) {
-  setpointRpm = v;
-  if (!pidMode) { integ = 0; pidMode = true; }
-  }
-  else if (!strcmp(s, "MODE")) {
-    pidMode = (v != 0);
-    integ = 0;
-    if (!pidMode) { encModule.write(0); lastPwm = 9999; }   // keluar PID -> motor berhenti
-  }
-  else if (!strcmp(s, "STOP")) {
+  if (!strcmp(s, "STOP")) {
     noInterrupts();
     finishTune(5);
     setpointRpm = 0;
     pidMode = false;
+    pidOut = 0;
+    resetPidState();
     encModule.write(0);
     lastPwm = 9999;                                          // paksa applyMotor(0)
     applyMotor(0);
+    interrupts();
+    return;
+  }
+
+  if (!strcmp(s, "RST")) {
+    noInterrupts();
+    resetPidState();
+    interrupts();
+    return;
+  }
+
+  char *sp = strchr(s, ' ');
+  if (!sp) return;
+  *sp = 0;
+  if (!parseFloatStrict(sp + 1, &v)) return;
+
+  if      (!strcmp(s, "KP")) Kp = clampFloat(v, PID_GAIN_MIN, PID_GAIN_MAX);
+  else if (!strcmp(s, "KI")) Ki = clampFloat(v, PID_GAIN_MIN, PID_GAIN_MAX);
+  else if (!strcmp(s, "KD")) Kd = clampFloat(v, PID_GAIN_MIN, PID_GAIN_MAX);
+  else if (!strcmp(s, "KB")) Kb = clampFloat(v, KB_MIN, KB_MAX);
+  else if (!strcmp(s, "TF")) {
+    noInterrupts();
+    Tf = clampFloat(v, TF_MIN, TF_MAX);
+    dFilt = 0.0f;
+    prevMeas = rpmFilt;
+    interrupts();
+  }
+  else if (!strcmp(s, "SP")) {
+    float clampedSp = clampFloat(v, RPM_MIN, RPM_MAX);
+    noInterrupts();
+    setpointRpm = clampedSp;
+    if (!pidMode) {
+      resetPidState();
+      pidMode = true;
+    }
+    interrupts();
+  }
+  else if (!strcmp(s, "MODE")) {
+    bool nextMode = (v != 0.0f);
+    noInterrupts();
+    resetPidState();
+    pidMode = nextMode;
+    if (!pidMode) {
+      pidOut = 0;
+      encModule.write(0);
+      lastPwm = 9999;   // keluar PID -> motor berhenti
+    }
     interrupts();
   }
 }
 
 void handleSerial() {
-  static char buf[32];
+  static char buf[48];
   static uint8_t n = 0;
   while (Serial.available()) {
     char ch = Serial.read();
@@ -521,12 +614,17 @@ void loop() {
   }
 
   if (digitalRead(stopButton) == LOW) {
+    noInterrupts();
     finishTune(5);
-    encModule.write(0);
-    knob = 0;
     setpointRpm = 0;
     pidMode = false;
+    pidOut = 0;
+    resetPidState();
     lastPwm = 9999;
+    applyMotor(0);
+    interrupts();
+    encModule.write(0);
+    knob = 0;
   }
   if (knob > KNOB_MAX)  { knob = KNOB_MAX;  encModule.write(knob * 4); }
   if (knob < -KNOB_MAX) { knob = -KNOB_MAX; encModule.write(knob * 4); }
@@ -536,8 +634,13 @@ void loop() {
   if (tuningActive) {
     // Relay output is owned by the deterministic control-timer ISR.
   } else if (pidMode) {
-    // mode PID: knob mengubah setpoint, PWM diatur ISR PID
-    if (knob != lastKnob) setpointRpm = knob * SP_STEP;
+    // mode PID: knob mengubah setpoint dengan batas aman RPM_MIN..RPM_MAX
+    if (knob != lastKnob) {
+      float clampedSp = clampFloat((float)(knob * SP_STEP), RPM_MIN, RPM_MAX);
+      setpointRpm = clampedSp;
+      knob = (long)lroundf(clampedSp / SP_STEP);
+      encModule.write(knob * 4);
+    }
   } else {
     // mode open loop: knob -> PWM langsung
     if (pwmKnob != lastPwm) {
@@ -608,12 +711,14 @@ void loop() {
   }
   if (ctrlTick) {
     ctrlTick = false;
+    int outPwm = tuningActive ? (tuneRelayHigh ? tuneRelayPwm : 0) :
+                 (pidMode ? pidOut : pwmKnob);
+    int satFlag = (pidMode && !tuningActive && pidSaturated) ? 1 : 0;
     Serial.print("T,");  Serial.print(millis());
     Serial.print(',');   Serial.print(setpointRpm);
     Serial.print(',');   Serial.print(rpmFilt);
-    Serial.print(',');
-    Serial.println(tuningActive ? (tuneRelayHigh ? tuneRelayPwm : 0) :
-                   (pidMode ? pidOut : pwmKnob));
+    Serial.print(',');   Serial.print(outPwm);
+    Serial.print(',');   Serial.println(satFlag);
   }
 #endif
 
