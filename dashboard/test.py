@@ -1,6 +1,6 @@
 import serial, threading, time
 
-ser = serial.Serial("/dev/ttyACM0", 115200, timeout=0.1)   # sesuaikan port
+ser = serial.Serial("COM12", 115200, timeout=0.1)   # sesuaikan port
 
 def reader():
     while True:
